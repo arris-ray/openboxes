@@ -11,6 +11,7 @@ import org.pih.warehouse.core.ActivityCode
 import org.pih.warehouse.core.Constants
 import org.pih.warehouse.core.Location
 import org.pih.warehouse.product.Product
+import org.pih.warehouse.productfacts.ProductIdentifiers
 
 @Unroll
 class StockScanServiceSpec extends Specification implements ServiceUnitTest<StockScanService>, DataTest {
@@ -459,7 +460,7 @@ class StockScanServiceSpec extends Specification implements ServiceUnitTest<Stoc
 
     void "createProductOnce rejects a barcode that a product already has, with a 409"() {
         given:
-        service.metaClass.findProductsByBarcode = { String barcode -> [new Product(name: "Beans")] }
+        service.metaClass.findProducts = { ProductIdentifiers identifiers -> [new Product(name: "Beans")] }
 
         when:
         service.createProductOnce(Stub(Location),
