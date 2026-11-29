@@ -13,7 +13,6 @@ import grails.converters.JSON
 
 import org.pih.warehouse.core.Location
 import org.pih.warehouse.core.UserService
-import org.pih.warehouse.inventory.ProductAvailabilityService
 import org.pih.warehouse.inventory.StockScanCommand
 import org.pih.warehouse.inventory.StockScanException
 import org.pih.warehouse.inventory.StockScanService
@@ -26,13 +25,12 @@ import org.pih.warehouse.product.Product
  *   GET  /api/stockScans?barcode=…   products with that barcode (UPC), with their stock at the current location
  *   POST /api/stockScans             add or use stock (see StockScanCommand)
  *
- * Not @Transactional: StockScanService commits the transaction, then product availability is refreshed here, so the
- * response shows the new quantities.
+ * Not @Transactional: StockScanService commits the transaction and refreshes product availability, so the response
+ * shows the new quantities.
  */
 class StockScanApiController {
 
     StockScanService stockScanService
-    ProductAvailabilityService productAvailabilityService
     UserService userService
 
     def list() {
@@ -53,8 +51,6 @@ class StockScanApiController {
             StockScanCommand command = StockScanCommand.fromJson(request.JSON)
             Transaction transaction = stockScanService.perform(location, command)
             Product product = transaction.transactionEntries.first().product
-
-            productAvailabilityService.refreshProductsAvailability(location.id, [product.id], false)
 
             Map stock = stockScanService.toProductStockJson(location, product)
             render([data: stock + [

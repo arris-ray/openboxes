@@ -30,7 +30,7 @@ import org.pih.warehouse.product.ProductType
  * (debit) transaction. Either way only the scanned lot and bin change, unlike record stock, which sets every row
  * it isn't given to zero.
  *
- * Transactions are saved with disableRefresh, so the caller must refresh product availability after the commit.
+ * Transactions are saved with disableRefresh; perform refreshes product availability itself, after the commit.
  */
 @Transactional
 class StockScanService {
@@ -41,11 +41,12 @@ class StockScanService {
     static final String DEFAULT_ADD_COMMENT = "Added by barcode scan"
     static final String DEFAULT_USE_COMMENT = "Used (barcode scan)"
 
-    /** Locks that serialize scans of the same product at the same location (see perform). */
+    /** Locks that serialize scans of the same product at the same location, and product creation (see perform). */
     private static final int LOCK_STRIPES = 64
     private static final Object[] LOCKS = (0..<LOCK_STRIPES).collect { new Object() } as Object[]
 
     InventoryService inventoryService
+    ProductAvailabilityService productAvailabilityService
     ProductService productService
     AdjustInventoryService adjustInventoryService
 
@@ -97,6 +98,20 @@ class StockScanService {
         return sortStockRows(rows)
     }
 
+    /**
+     * Like getStockRows, but calculated from the product's transactions rather than read from the product
+     * availability table, which other pages refresh in the background and so can be out of date.
+     */
+    @Transactional(readOnly = true)
+    List<AvailableItem> getStockRowsFromTransactions(Location location, Product product) {
+        List<BinLocationItem> items = inventoryService.getProductQuantityByBinLocation(location, product, Boolean.FALSE)
+        List<AvailableItem> rows = items.findAll { it.product?.id == product.id && it.quantity }.collect {
+            new AvailableItem(inventoryItem: it.inventoryItem, binLocation: it.binLocation,
+                    quantityOnHand: it.quantity, quantityAvailable: it.quantity)
+        }
+        return sortStockRows(rows)
+    }
+
     static List<AvailableItem> sortStockRows(List<AvailableItem> rows) {
         return rows.sort(false) { a, b ->
             Date expiryA = a.inventoryItem?.expirationDate
@@ -135,20 +150,39 @@ class StockScanService {
     }
 
     /**
-     * Records the scan as a transaction at the location, and commits it.
+     * Records the scan as a transaction at the location, commits it, and refreshes the product's availability.
      *
-     * Scans of the same product at the same location run one at a time, from the same-second check until the commit.
-     * Otherwise two scans arriving together both see the current second as free (see findFreeTransactionDate). This
-     * only covers a single application server, which is how this page is meant to be used.
+     * Scans of the same product at the same location run one at a time, from the stock check until the refresh.
+     * Otherwise two scans arriving together both see the current second as free (see findFreeTransactionDate), or
+     * both see the last unit on hand. Scans that create a product all run one at a time, whatever the location, so
+     * the same barcode can't be created twice. This only covers a single application server, which is how this page
+     * is meant to be used.
      *
      * @return the saved transaction, whose single entry holds the product
      */
     @NotTransactional
     Transaction perform(Location location, StockScanCommand command) {
         validateQuantity(command.quantity)
-        String productKey = command.newProduct ? "new:${command.barcode}" : command.productId
-        synchronized (lockFor("${location.id}:${productKey}")) {
-            return performInTransaction(location, command)
+        synchronized (lockFor(lockKey(location, command))) {
+            Transaction transaction = performInTransaction(location, command)
+            refreshAvailability(location, transaction.transactionEntries.first().product)
+            return transaction
+        }
+    }
+
+    static String lockKey(Location location, StockScanCommand command) {
+        return command.newProduct ? "new-product" : "${location.id}:${command.productId}"
+    }
+
+    /**
+     * Refreshes the product's availability at the location. A failure is only logged: the transaction is already
+     * committed, and the stock checks here don't rely on the availability table.
+     */
+    void refreshAvailability(Location location, Product product) {
+        try {
+            productAvailabilityService.refreshProductsAvailability(location.id, [product.id], false)
+        } catch (Exception e) {
+            log.error("Couldn't refresh product availability for product ${product.id} at location ${location.id}", e)
         }
     }
 
@@ -167,7 +201,7 @@ class StockScanService {
             throw StockScanException.badRequest("Send either an existing product or a new product, not both")
         }
 
-        Product product = command.newProduct ? createProduct(location, command) : requireProduct(command.productId)
+        Product product = command.newProduct ? createProductOnce(location, command) : requireProduct(command.productId)
         String lotNumber = command.lotNumber ?: null
         validateLotAndExpiry(product, lotNumber, command.expirationDate)
         Location binLocation = findBinLocation(location, command.binLocationId)
@@ -186,7 +220,7 @@ class StockScanService {
         }
 
         Product product = requireProduct(command.productId)
-        AvailableItem row = chooseStockRow(getStockRows(location, product), command.inventoryItemId,
+        AvailableItem row = chooseStockRow(getStockRowsFromTransactions(location, product), command.inventoryItemId,
                 command.binLocationId)
         if (command.quantity > row.quantityOnHand) {
             throw StockScanException.badRequest("Only ${row.quantityOnHand} on hand there, so you can't use ${command.quantity}")
@@ -294,6 +328,21 @@ class StockScanService {
         transaction.transactionNumber = inventoryService.generateTransactionNumber(transaction)
         transaction.save(failOnError: true)
         return transaction
+    }
+
+    /**
+     * Creates the product, unless one with that barcode already exists: someone else may have created it since this
+     * barcode was scanned. Runs under the product creation lock (see perform).
+     *
+     * @throws StockScanException with status 409 if the product already exists
+     */
+    Product createProductOnce(Location location, StockScanCommand command) {
+        List<Product> existing = findProductsByBarcode(command.barcode)
+        if (existing) {
+            throw new StockScanException(409,
+                    "${existing.first().name} already has this barcode (someone may have just added it). Scan again to add to it.")
+        }
+        return createProduct(location, command)
     }
 
     private Product createProduct(Location location, StockScanCommand command) {

@@ -372,6 +372,112 @@ class StockScanServiceSpec extends Specification implements ServiceUnitTest<Stoc
         ]
     }
 
+    void "lockKey puts every new product under one lock, whatever the location or barcode"() {
+        given:
+        Location here = Stub(Location) { getId() >> "loc-1" }
+        Location there = Stub(Location) { getId() >> "loc-2" }
+
+        expect:
+        StockScanService.lockKey(here, new StockScanCommand(newProductName: "Beans", barcode: "012345678905")) == "new-product"
+        StockScanService.lockKey(there, new StockScanCommand(newProductName: "Beans", barcode: "0012345678905")) == "new-product"
+    }
+
+    void "lockKey keys an existing product by location and product"() {
+        given:
+        Location location = Stub(Location) { getId() >> "loc-1" }
+
+        expect:
+        StockScanService.lockKey(location, new StockScanCommand(productId: "prod-1")) == "loc-1:prod-1"
+    }
+
+    void "getStockRowsFromTransactions keeps the product's rows with stock, soonest expiry first"() {
+        given:
+        Product product = new Product(name: "Beans")
+        product.id = "prod-1"
+        Product other = new Product(name: "Rice")
+        other.id = "prod-2"
+        Location location = Stub(Location)
+        service.inventoryService = Stub(InventoryService) {
+            getProductQuantityByBinLocation(location, product, false) >> [
+                    binLocationItem(product, "later", 4, new Date(2030 - 1900, 0, 1)),
+                    binLocationItem(product, "empty", 0, null),
+                    binLocationItem(other, "rice", 7, null),
+                    binLocationItem(product, "sooner", 2, new Date(2027 - 1900, 0, 1)),
+            ]
+        }
+
+        when:
+        List<AvailableItem> rows = service.getStockRowsFromTransactions(location, product)
+
+        then:
+        rows*.inventoryItem*.id == ["sooner", "later"]
+        rows*.quantityOnHand == [2, 4]
+    }
+
+    void "perform refreshes availability after the commit, before releasing the lock"() {
+        given:
+        Product product = new Product(name: "Beans")
+        product.id = "prod-1"
+        Location location = Stub(Location) { getId() >> "loc-1" }
+        StockScanCommand command = new StockScanCommand(action: StockScanAction.USE, productId: "prod-1", quantity: 1)
+        Transaction transaction = new Transaction()
+        transaction.addToTransactionEntries(new TransactionEntry(product: product))
+        List<String> steps = []
+        service.metaClass.performInTransaction = { Location l, StockScanCommand c ->
+            steps << "commit"
+            return transaction
+        }
+        service.productAvailabilityService = Mock(ProductAvailabilityService)
+
+        when:
+        Transaction result = service.perform(location, command)
+
+        then:
+        1 * service.productAvailabilityService.refreshProductsAvailability("loc-1", ["prod-1"], false) >> {
+            assert Thread.holdsLock(StockScanService.lockFor(StockScanService.lockKey(location, command)))
+            steps << "refresh"
+        }
+        steps == ["commit", "refresh"]
+        result.is(transaction)
+    }
+
+    void "perform returns the transaction when the refresh fails"() {
+        given:
+        Product product = new Product(name: "Beans")
+        product.id = "prod-1"
+        Location location = Stub(Location) { getId() >> "loc-1" }
+        Transaction transaction = new Transaction()
+        transaction.addToTransactionEntries(new TransactionEntry(product: product))
+        service.metaClass.performInTransaction = { Location l, StockScanCommand c -> transaction }
+        service.productAvailabilityService = Stub(ProductAvailabilityService) {
+            refreshProductsAvailability(*_) >> { throw new RuntimeException("deadlock") }
+        }
+
+        expect:
+        service.perform(location, new StockScanCommand(productId: "prod-1", quantity: 1)).is(transaction)
+    }
+
+    void "createProductOnce rejects a barcode that a product already has, with a 409"() {
+        given:
+        service.metaClass.findProductsByBarcode = { String barcode -> [new Product(name: "Beans")] }
+
+        when:
+        service.createProductOnce(Stub(Location),
+                new StockScanCommand(barcode: "012345678905", newProductName: "Beans again"))
+
+        then:
+        StockScanException e = thrown()
+        e.status == 409
+        e.message.contains("Beans")
+    }
+
+    private static BinLocationItem binLocationItem(Product product, String inventoryItemId, int quantity,
+                                                   Date expirationDate) {
+        InventoryItem inventoryItem = new InventoryItem(product: product, expirationDate: expirationDate)
+        inventoryItem.id = inventoryItemId
+        return new BinLocationItem(product: product, inventoryItem: inventoryItem, quantity: quantity)
+    }
+
     private static AvailableItem row(String inventoryItemId, String binLocationId, int quantityOnHand,
                                      Date expirationDate = null) {
         InventoryItem inventoryItem = new InventoryItem(expirationDate: expirationDate)
